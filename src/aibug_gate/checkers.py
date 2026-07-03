@@ -229,38 +229,196 @@ class SplitSingleSpace:
 # Provenance: PR #661 open; bug on master (07814cb11415) = ordinal [-2] IndexError.
 # --------------------------------------------------------------------------- #
 class NegativeIndexNoGuard:
-    """``x[-k]`` with ``k >= 2`` — IndexError if the sequence is shorter than k."""
+    """``x[-k]`` with ``k >= 2`` — IndexError if the sequence is shorter than k.
+
+    Suppressed when a *dominating* guard protects the access:
+
+    * a ``len(x) >= K`` / ``len(x) > K`` / ``len(x) == K`` comparison (``K`` large
+      enough that ``len(x) >= k`` is guaranteed) appearing in the test of an
+      ``if`` / ``while`` whose body contains the subscript; OR
+    * a ``try: ... except IndexError:`` wrapping the access.
+
+    The length-guard-IS-the-fix case (``if len(s) >= 2: return s[-2]``) used to
+    fire as a false positive because the rule only matched the subscript shape.
+    The guard-detection pass below checks the enclosing scope before reporting.
+    """
 
     code = "AB003"
     name = "negative-index-no-guard"
     tier = PEDANTIC
 
+    @staticmethod
+    def _target_name(node: ast.Subscript) -> str | None:
+        # We only chain guards off simple ``Name`` receivers (``s[-2]``); richer
+        # receivers (``self.x[-2]``, ``f()[0][-2]``) skip guard detection rather
+        # than risk a mis-match on the wrong symbol.
+        if isinstance(node.value, ast.Name):
+            return node.value.id
+        return None
+
+    @staticmethod
+    def _effective_min_len(op: ast.cmpop, cmp_val: int) -> int | None:
+        """The minimum length the comparison guarantees, or None if it does not
+        establish a lower bound on ``len(x)``.
+
+        ``len(x) >= K`` -> K. ``len(x) > K`` -> K + 1. ``len(x) == K`` -> K.
+        ``<`` / ``<=`` / ``!=`` establish no lower bound (they upper-bound or
+        negate), so they cannot dominate a deep-index access.
+        """
+        if isinstance(op, (ast.GtE, ast.Eq)):
+            return cmp_val
+        if isinstance(op, ast.Gt):
+            return cmp_val + 1
+        return None
+
+    @classmethod
+    def _len_guard_thresholds(
+        cls, test: ast.expr, target: str
+    ) -> list[int]:
+        """Effective minimum lengths established by ``len(target)`` comparisons
+        in ``test``. A test like ``len(s) >= 2 and other`` contributes ``[2]``.
+        """
+        out: list[int] = []
+        for node in ast.walk(test):
+            if not isinstance(node, ast.Compare):
+                continue
+            left = node.left
+            if not (
+                isinstance(left, ast.Call)
+                and isinstance(left.func, ast.Name)
+                and left.func.id == "len"
+                and len(left.args) == 1
+                and isinstance(left.args[0], ast.Name)
+                and left.args[0].id == target
+            ):
+                continue
+            for op, cmp in zip(node.ops, node.comparators):
+                if not isinstance(cmp, ast.Constant) or not isinstance(
+                    cmp.value, int
+                ):
+                    continue
+                eff = cls._effective_min_len(op, cmp.value)
+                if eff is not None:
+                    out.append(eff)
+        return out
+
+    @staticmethod
+    def _excepts_index_error(handler: ast.ExceptHandler) -> bool:
+        """A handler that catches IndexError (bare ``except:`` counts)."""
+        if handler.type is None:
+            return True
+
+        def names_in(t: ast.expr) -> set[str]:
+            if isinstance(t, ast.Name):
+                return {t.id}
+            if isinstance(t, ast.Attribute):
+                return {t.attr}
+            if isinstance(t, ast.Tuple):
+                out: set[str] = set()
+                for e in t.elts:
+                    out |= names_in(e)
+                return out
+            return set()
+
+        return "IndexError" in names_in(handler.type)
+
+    @staticmethod
+    def _build_parent_map(tree: ast.AST) -> dict[ast.AST, ast.AST]:
+        parent: dict[ast.AST, ast.AST] = {}
+        for node in ast.walk(tree):
+            for child in ast.iter_child_nodes(node):
+                parent[child] = node
+        return parent
+
+    @classmethod
+    def _is_within_body(cls, target: ast.AST, root: ast.AST) -> bool:
+        """Whether ``target`` is textually within ``root.body`` (not ``orelse``)."""
+        for stmt in getattr(root, "body", []):
+            for n in ast.walk(stmt):
+                if n is target:
+                    return True
+        return False
+
+    @classmethod
+    def _has_dominating_len_guard(
+        cls,
+        subscript: ast.Subscript,
+        target: str,
+        magnitude: int,
+        tree: ast.AST,
+        parent_map: dict[ast.AST, ast.AST],
+    ) -> bool:
+        # Walk every If/While in the tree; if its test establishes a sufficient
+        # ``len(target)`` lower bound AND the subscript is within its body, the
+        # guard dominates the access.
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.If, ast.While)):
+                continue
+            thresholds = cls._len_guard_thresholds(node.test, target)
+            if not thresholds:
+                continue
+            if max(thresholds) < magnitude:
+                continue
+            if cls._is_within_body(subscript, node):
+                return True
+        return False
+
+    @classmethod
+    def _has_index_error_handler(
+        cls,
+        subscript: ast.Subscript,
+        tree: ast.AST,
+    ) -> bool:
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Try):
+                continue
+            if not any(cls._excepts_index_error(h) for h in node.handlers):
+                continue
+            if cls._is_within_body(subscript, node):
+                return True
+        return False
+
     def check(
         self, tree: ast.AST, path: str, source: str | None = None
     ) -> list[Finding]:
         out: list[Finding] = []
+        parent_map = self._build_parent_map(tree)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Subscript):
                 continue
             idx = node.slice
-            if (
+            if not (
                 isinstance(idx, ast.UnaryOp)
                 and isinstance(idx.op, ast.USub)
                 and isinstance(idx.operand, ast.Constant)
                 and isinstance(idx.operand.value, int)
                 and idx.operand.value >= 2
             ):
-                target = ast.unparse(node.value)
-                out.append(
-                    Finding(
-                        path,
-                        node.lineno,
-                        node.col_offset,
-                        self.code,
-                        f"{target}[-{idx.operand.value}] raises IndexError if "
-                        f"len({target}) < {idx.operand.value}; add a length guard",
-                    )
+                continue
+            target = self._target_name(node)
+            magnitude = idx.operand.value
+            # Guard detection: only suppress when a dominating length guard or
+            # an IndexError handler protects THIS specific access. ``target``
+            # is None for non-Name receivers -- those skip guard detection
+            # (the access still fires, which is the safe default).
+            if target is not None:
+                if self._has_dominating_len_guard(
+                    node, target, magnitude, tree, parent_map
+                ):
+                    continue
+            if self._has_index_error_handler(node, tree):
+                continue
+            target_src = ast.unparse(node.value)
+            out.append(
+                Finding(
+                    path,
+                    node.lineno,
+                    node.col_offset,
+                    self.code,
+                    f"{target_src}[-{magnitude}] raises IndexError if "
+                    f"len({target_src}) < {magnitude}; add a length guard",
                 )
+            )
         return out
 
 
@@ -536,6 +694,48 @@ class RadixFromSourceNotOverride:
                 return True
         return False
 
+    @staticmethod
+    def _len_flows_into_arithmetic(fn: ast.AST, base: str) -> bool:
+        """Whether ``len(base)`` (directly or via a single-hop alias) appears
+        as a multiplicand in the function body -- the radix-arithmetic signal.
+
+        shortuuid's bug class is ``alpha_len = len(alphabet); ... * alpha_len``:
+        the length derived from the stale source becomes the radix of a
+        positional-notation multiply. A ``len(base)`` that only appears in an
+        error message, log line, or string interpolation does not flow into
+        arithmetic and is not this bug class.
+        """
+        aliases: set[str] = {base}
+        for node in ast.walk(fn):
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name)
+                and node.value.func.id == "len"
+                and len(node.value.args) == 1
+                and isinstance(node.value.args[0], ast.Name)
+                and node.value.args[0].id == base
+            ):
+                aliases.add(node.targets[0].id)
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.Mult):
+                continue
+            for side in (node.left, node.right):
+                if isinstance(side, ast.Name) and side.id in aliases:
+                    return True
+                if (
+                    isinstance(side, ast.Call)
+                    and isinstance(side.func, ast.Name)
+                    and side.func.id == "len"
+                    and len(side.args) == 1
+                    and isinstance(side.args[0], ast.Name)
+                    and side.args[0].id == base
+                ):
+                    return True
+        return False
+
     def check(
         self, tree: ast.AST, path: str, source: str | None = None
     ) -> list[Finding]:
@@ -554,7 +754,10 @@ class RadixFromSourceNotOverride:
                 # the override through and there is no bug.
                 if self._len_of(node, base + "_index"):
                     continue
-                if not self._len_of(node, base):
+                # The bug class is radix/length flowing into arithmetic -- a
+                # bare ``len(base)`` in an error message or log line does not
+                # reach a multiplicand and is not the shortuuid failure mode.
+                if not self._len_flows_into_arithmetic(node, base):
                     continue
                 idx = base + "_index"
                 out.append(
@@ -667,8 +870,10 @@ class LogExpRoundedMantissaNoCarry:
         """A carry-guard bumps the exponent after the format step.
 
         humanize's fix is ``if ... >= base: exp += 1``. The discriminator is an
-        in-place increment of ``exp`` (``AugAssign(Add)``); its presence means
-        the author handled the rollover and the rule must stay silent.
+        increment of ``exp``: either in-place (``AugAssign(Add)``) or a plain
+        re-assignment ``exp = exp + <delta>`` whose right-hand side is a
+        ``BinOp(Add)`` with ``exp`` as one operand. Either form's presence
+        means the author handled the rollover and the rule must stay silent.
         """
         for node in ast.walk(fn):
             if (
@@ -676,6 +881,25 @@ class LogExpRoundedMantissaNoCarry:
                 and isinstance(node.op, ast.Add)
                 and isinstance(node.target, ast.Name)
                 and node.target.id == exp_name
+            ):
+                return True
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == exp_name
+                and isinstance(node.value, ast.BinOp)
+                and isinstance(node.value.op, ast.Add)
+                and (
+                    (
+                        isinstance(node.value.left, ast.Name)
+                        and node.value.left.id == exp_name
+                    )
+                    or (
+                        isinstance(node.value.right, ast.Name)
+                        and node.value.right.id == exp_name
+                    )
+                )
             ):
                 return True
         return False

@@ -140,6 +140,19 @@ def test_ab001_silent_when_literals_differ():
     assert "AB001" not in _codes(src)
 
 
+def test_ab001_silent_on_removeprefix_fix():
+    # Fixed form (the rule's own recommendation): drop the strip-via-replace
+    # entirely and call str.removeprefix / removesuffix. The rule shape (If
+    # startswith + Call replace(literal, "")) is broken by using the right
+    # method, so the rule has nothing to match.
+    src = (
+        "def f(path):\n"
+        "    if path.startswith('/blob/'):\n"
+        "        return path.removeprefix('/blob/')\n"
+    )
+    assert "AB001" not in _codes(src)
+
+
 # --------------------------------------------------------------------------- #
 # AB002 — str.split(' ') (nameparser #164, merged)
 # --------------------------------------------------------------------------- #
@@ -169,6 +182,100 @@ def test_ab003_fires_on_deep_negative_index():
 def test_ab003_silent_on_minus_one():
     src = "def f(s):\n    return s[-1]\n"
     assert "AB003" not in _codes(src, pedantic=True)
+
+
+def test_ab003_silent_when_dominated_by_ge_len_guard():
+    # The length guard IS the fix -- ``if len(s) >= 2: return s[-2]`` cannot
+    # raise IndexError. Reported as a false positive in v0.2; the guard
+    # detection pass now suppresses it.
+    src = (
+        "def f(s):\n"
+        "    if len(s) >= 2:\n"
+        "        return s[-2]\n"
+    )
+    assert "AB003" not in _codes(src, pedantic=True)
+
+
+def test_ab003_silent_when_dominated_by_gt_len_guard():
+    # ``len(s) > 1`` is ``len(s) >= 2`` for integer len -- must also suppress.
+    src = (
+        "def f(s):\n"
+        "    if len(s) > 1:\n"
+        "        return s[-2]\n"
+    )
+    assert "AB003" not in _codes(src, pedantic=True)
+
+
+def test_ab003_silent_when_dominated_by_eq_len_guard():
+    src = (
+        "def f(s):\n"
+        "    if len(s) == 2:\n"
+        "        return s[-2]\n"
+    )
+    assert "AB003" not in _codes(src, pedantic=True)
+
+
+def test_ab003_silent_inside_try_except_indexerror():
+    # The wrapping try/except swallows the IndexError; the rule must stay
+    # silent because the access is guarded at runtime.
+    src = (
+        "def f(s):\n"
+        "    try:\n"
+        "        return s[-2]\n"
+        "    except IndexError:\n"
+        "        return None\n"
+    )
+    assert "AB003" not in _codes(src, pedantic=True)
+
+
+def test_ab003_fires_when_len_guard_below_threshold():
+    # ``len(s) >= 1`` does NOT protect ``s[-2]`` -- effective min len is 1,
+    # but magnitude is 2. The guard-detection pass must not over-suppress.
+    src = (
+        "def f(s):\n"
+        "    if len(s) >= 1:\n"
+        "        return s[-2]\n"
+    )
+    assert _codes(src, pedantic=True) == ["AB003"]
+
+
+def test_ab003_fires_when_len_guard_on_other_name():
+    # A guard on ``t`` does not protect ``s[-2]``.
+    src = (
+        "def f(s, t):\n"
+        "    if len(t) >= 2:\n"
+        "        return s[-2]\n"
+    )
+    assert _codes(src, pedantic=True) == ["AB003"]
+
+
+def test_ab003_fires_when_subscript_in_orelse_of_guard():
+    # The subscript sits in the else-branch of ``if len(s) >= 2``, i.e. it
+    # runs precisely when ``len(s) < 2``, so the guard does NOT dominate it
+    # and the rule must still fire. Guard detection must not over-suppress.
+    src = (
+        "def f(s):\n"
+        "    if len(s) >= 2:\n"
+        "        return None\n"
+        "    else:\n"
+        "        return s[-2]\n"
+    )
+    assert _codes(src, pedantic=True) == ["AB003"]
+
+
+def test_ab003_fires_when_guard_negated_in_early_return_but_unreachable():
+    # The guard ``if len(s) < 2: return`` IS an early-return shape that
+    # protects the trailing access semantically, but it is NOT in an enclosing
+    # if/while body -- dominance-based guard detection intentionally does not
+    # recognize the early-return form. We assert the conservative behavior
+    # (rule still fires) so a future improvement is a deliberate change.
+    src = (
+        "def f(s):\n"
+        "    if len(s) < 2:\n"
+        "        return None\n"
+        "    return s[-2]\n"
+    )
+    assert _codes(src, pedantic=True) == ["AB003"]
 
 
 # --------------------------------------------------------------------------- #
@@ -320,6 +427,33 @@ def test_ab006_silent_when_no_companion_index_param():
     assert "AB006" not in _codes(src)
 
 
+def test_ab006_silent_when_len_in_error_message_only():
+    # Reviewer FP, reproduced: ``len(alphabet)`` appears in an error message
+    # but does NOT flow into radix arithmetic. The bug class is the radix
+    # flowing into a multiply (shortuuid's ``* alpha_len``), so a length that
+    # only appears in a raise/log is not the bug and must stay silent.
+    src = (
+        "def f(x, x_index=None):\n"
+        "    if x_index is None:\n"
+        "        x_index = list(x)\n"
+        "    raise ValueError(f\"len was {len(x)}\")\n"
+    )
+    assert "AB006" not in _codes(src)
+
+
+def test_ab006_fires_when_len_flows_into_multiplication_directly():
+    # The bug class in its direct form: ``x_index * len(x)`` -- len of the
+    # stale source is the radix operand of a multiply. The flow check must
+    # catch this even without an intervening alias.
+    src = (
+        "def f(x, x_index=None):\n"
+        "    if x_index is None:\n"
+        "        x_index = list(x)\n"
+        "    return x_index[0] * len(x)\n"
+    )
+    assert _codes(src) == ["AB006"]
+
+
 # --------------------------------------------------------------------------- #
 # AB007 -- log-derived exponent + rounded mantissa, no carry-guard
 # Origin: python-humanize/humanize #329 (merged)
@@ -348,6 +482,24 @@ def test_ab007_silent_when_carry_guard_present():
         "    exp = int(min(log(abs_bytes, base), len(suffix)))\n"
         "    if exp < len(suffix) and abs(format % (abs_bytes / (base**exp))) >= base:\n"
         "        exp += 1\n"
+        "    ret = format % (bytes_ / (base ** exp))\n"
+        "    return ret\n"
+    )
+    assert "AB007" not in _codes(src, pedantic=True)
+
+
+def test_ab007_silent_when_carry_guard_is_plain_assign():
+    # Reviewer FP, reproduced: the carry-guard written as
+    # ``exp = exp + 1`` (Assign with BinOp(Add) rhs) instead of ``exp += 1``
+    # used to fire because the discriminator only recognized AugAssign. Both
+    # forms bump the exponent on rollover, so both must stay silent.
+    src = (
+        "def naturalsize(bytes_, base, suffix, format):\n"
+        "    from math import log\n"
+        "    abs_bytes = abs(bytes_)\n"
+        "    exp = int(min(log(abs_bytes, base), len(suffix)))\n"
+        "    if abs(format % (abs_bytes / (base**exp))) >= base:\n"
+        "        exp = exp + 1\n"
         "    ret = format % (bytes_ / (base ** exp))\n"
         "    return ret\n"
     )
