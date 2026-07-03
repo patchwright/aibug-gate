@@ -111,3 +111,26 @@ jobs:
         run: pip install mypy==1.13.0
       - name: mypy --strict
         run: mypy --strict src/aibug_gate
+
+  corpus:
+    # FP-stability gate (mirrors mcp-lint). Installs four pinned real-world
+    # Pallets packages (flask/jinja2/click/werkzeug) into a throwaway venv,
+    # runs ALL aibug-gate rules (pedantic tier) against each package's source,
+    # and compares per-rule finding counts to scripts/corpus_baseline.json.
+    # A checker change that drifts the counts -- a guard-detection regression
+    # that silences a tracked hit, or a broadening that floods the corpus --
+    # fails here before a tag is cut. The adversarial review flagged the
+    # missing FP-rate measurement; this gate is the discipline that closes it.
+    # See RELEASING.md and scripts/corpus_diff.py for the update protocol.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install uv
+        run: pip install uv
+      - name: Install package (editable, for in-process scan_source)
+        run: pip install -e .
+      - name: Corpus gate (drift vs baseline)
+        run: uv run python scripts/corpus_diff.py

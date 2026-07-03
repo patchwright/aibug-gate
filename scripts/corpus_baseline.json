@@ -1,0 +1,62 @@
+{
+  "_comment": "Expected aibug-gate finding counts over a pinned real-world Pallets-packages corpus. scripts/corpus_diff.py compares live counts to this; a drift fails the pre-release gate (RELEASING.md) so a false-positive explosion or a guard-detection regression is caught before tagging, not by external red-teaming. The corpus covers the string-handling / CLI / web-util surfaces where AB001-AB008 patterns appear in mature code: flask (web), jinja2 (templating), click (CLI), werkzeug (web util). All rules run in pedantic mode so the higher-FP rules (AB002/AB003/AB005/AB007/AB008) are tracked, not just the default tier. The 6 non-zero hits on this corpus are pedantic-tier advisories on mature code (jinja2 AB002 .rsplit(' '), werkzeug AB002 .split(' '), werkzeug AB003 args[-2] x2, jinja2 AB005 not-and-in-or x2) -- whether each is an FP or an intentional pattern is for the maintainer to decide; the gate's job is that the COUNT does not drift silently when a checker changes. Default-tier rules (AB001/AB004/AB006) read 0 across all four packages, which is the 'default tier must stay FP-near-zero on real code' property. Update with `corpus_diff.py --update` ONLY after confirming a count change is intended, and record why.",
+  "_pinned": {
+    "flask": "3.0.3",
+    "jinja2": "3.1.4",
+    "click": "8.1.7",
+    "werkzeug": "3.0.3"
+  },
+  "_scanned_at_version": "0.2.1",
+  "_rules": {
+    "AB001": "replace-to-empty-prefix (default tier). Reads 0 on this corpus: the removeprefix/removesuffix mixup is rare in mature code.",
+    "AB002": "split-single-space (pedantic). jinja2/filters.py:904 .rsplit(' '), werkzeug/http.py:712 .split(' ') -- both in mature parsing code where empty-token semantics may be intentional; tracked as FP-stability signal.",
+    "AB003": "negative-index-no-guard (pedantic). werkzeug/wrappers/request.py:187,192 args[-2] x2 -- two accesses in the same request-parsing function; guard detection does not suppress because no len(args)>=2 / IndexError handler is in scope. Tracked.",
+    "AB004": "argparse-dead-dest (default). Reads 0: none of the Pallets packages ship an argparse dest that is parsed-then-ignored.",
+    "AB005": "not-and-in-or-precedence (pedantic advisory). jinja2/compiler.py:790, jinja2/filters.py:203 -- advisory precedence notes on mature code; tracked.",
+    "AB006": "radix-from-source-not-override (default). Reads 0: the shortuuid override idiom does not appear.",
+    "AB007": "log-exp-rounded-mantissa-no-carry (pedantic). Reads 0: no log-derived-exponent humanizer in this corpus.",
+    "AB008": "magnitude-bin-inclusive-boundary (pedantic). Reads 0: no consecutive-pairs magnitude-binning loop."
+  },
+  "counts": {
+    "flask": {
+      "AB001": 0,
+      "AB002": 0,
+      "AB003": 0,
+      "AB004": 0,
+      "AB005": 0,
+      "AB006": 0,
+      "AB007": 0,
+      "AB008": 0
+    },
+    "jinja2": {
+      "AB001": 0,
+      "AB002": 1,
+      "AB003": 0,
+      "AB004": 0,
+      "AB005": 2,
+      "AB006": 0,
+      "AB007": 0,
+      "AB008": 0
+    },
+    "click": {
+      "AB001": 0,
+      "AB002": 0,
+      "AB003": 0,
+      "AB004": 0,
+      "AB005": 0,
+      "AB006": 0,
+      "AB007": 0,
+      "AB008": 0
+    },
+    "werkzeug": {
+      "AB001": 0,
+      "AB002": 1,
+      "AB003": 2,
+      "AB004": 0,
+      "AB005": 0,
+      "AB006": 0,
+      "AB007": 0,
+      "AB008": 0
+    }
+  }
+}
