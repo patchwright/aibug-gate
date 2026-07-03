@@ -474,12 +474,324 @@ class NotAndInOr:
         return out
 
 
+# --------------------------------------------------------------------------- #
+# AB006 — radix/length derived from the original param after an override guard
+# Origin: skorokithakis/shortuuid PR #115
+# Provenance: fix merged in #115 (496cddf186b6); bug = alpha_len = len(alphabet)
+# even though alphabet_index (the override) was the documented source of truth.
+# --------------------------------------------------------------------------- #
+class RadixFromSourceNotOverride:
+    """``len(<P>)`` after an ``if <P>_index is None:`` override guard.
+
+    The override idiom -- ``def f(x, x_index=None): if x_index is None:
+    x_index = ...`` -- promises the caller that passing ``x_index`` makes
+    ``x`` irrelevant. Taking ``len(x)`` afterwards (for a radix, capacity,
+    or count) silently breaks that promise: the derived value still tracks
+    the stale ``x``. shortuuid's ``string_to_int`` shipped exactly this bug
+    -- ``alpha_len = len(alphabet)`` instead of ``len(alphabet_index)`` --
+    so every call that supplied a precomputed index decoded wrong numbers.
+    """
+
+    code = "AB006"
+    name = "radix-from-source-not-override"
+    tier = DEFAULT
+
+    @staticmethod
+    def _override_pairs(args: list[ast.arg]) -> set[str]:
+        """Param names ``P`` for which a companion ``P_index`` param exists."""
+        names = {a.arg for a in args}
+        return {a.arg for a in args if a.arg + "_index" in names}
+
+    @staticmethod
+    def _has_none_guard(fn: ast.FunctionDef, base: str) -> bool:
+        idx = base + "_index"
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.If):
+                continue
+            test = node.test
+            if not isinstance(test, ast.Compare):
+                continue
+            if not isinstance(test.left, ast.Name) or test.left.id != idx:
+                continue
+            if not any(isinstance(op, ast.Is) for op in test.ops):
+                continue
+            if not test.comparators:
+                continue
+            cmp = test.comparators[0]
+            if isinstance(cmp, ast.Constant) and cmp.value is None:
+                return True
+        return False
+
+    @staticmethod
+    def _len_of(fn: ast.AST, name: str) -> bool:
+        for node in ast.walk(fn):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "len"
+                and len(node.args) == 1
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id == name
+            ):
+                return True
+        return False
+
+    def check(
+        self, tree: ast.AST, path: str, source: str | None = None
+    ) -> list[Finding]:
+        out: list[Finding] = []
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            args = node.args
+            all_args = (*args.posonlyargs, *args.args, *args.kwonlyargs)
+            bases = self._override_pairs(all_args)
+            for base in bases:
+                if not self._has_none_guard(node, base):
+                    continue
+                # Fixed shape derives the length from the override, not the
+                # original -- if len(<base>_index) appears, the author wired
+                # the override through and there is no bug.
+                if self._len_of(node, base + "_index"):
+                    continue
+                if not self._len_of(node, base):
+                    continue
+                idx = base + "_index"
+                out.append(
+                    Finding(
+                        path,
+                        node.lineno,
+                        node.col_offset,
+                        self.code,
+                        f"len({base!r}) is derived from the original parameter "
+                        f"even though {idx!r} is the documented override "
+                        f"(see the `if {idx} is None:` guard); use "
+                        f"len({idx!r}) or the radix/length will track the "
+                        "stale source",
+                    )
+                )
+        return out
+
+
+# --------------------------------------------------------------------------- #
+# AB007 — log-derived exponent + rounded mantissa, no carry-guard  (PEDANTIC)
+# Origin: python-humanize/humanize PR #329
+# Provenance: fix merged in #329 (823ad6096e1e); bug = naturalsize() chose the
+# SI suffix from the unrounded byte count, then %.1f rounded 999.999 up to
+# 1000.0 and the value rendered as "1000.0 kB" instead of "1.0 MB".
+# --------------------------------------------------------------------------- #
+class LogExpRoundedMantissaNoCarry:
+    """``exp = int(log(x, base))`` then ``x / base**exp`` formatted, no carry.
+
+    When the exponent is chosen from the unrounded value and the mantissa is
+    formatted with rounding afterwards, the rounded mantissa can reach exactly
+    ``base`` (e.g. 999.999 -> "1000.0"). Without a carry-guard that bumps the
+    exponent when the mantissa overflows, the output renders as
+    "1000.0 <unit>" instead of rolling into "1.0 <next-unit>". This is the
+    naturalsize() class of bug -- any log-based humanizer without a carry step
+    ships it.
+    """
+
+    code = "AB007"
+    name = "log-exp-rounded-mantissa-no-carry"
+    tier = PEDANTIC
+
+    @staticmethod
+    def _int_func(node: ast.Call) -> str | None:
+        f = node.func
+        if isinstance(f, ast.Name):
+            return f.id
+        if isinstance(f, ast.Attribute):
+            return f.attr
+        return None
+
+    @classmethod
+    def _log_call_args(cls, inner: ast.expr) -> tuple[str, str] | None:
+        """Extract (x_src, base_src) from a ``log(x, base)`` call, possibly
+        wrapped in ``min(...)`` / ``max(...)`` -- both forms appear in
+        humanize's naturalsize and its derivatives."""
+        if not isinstance(inner, ast.Call):
+            return None
+        fn = cls._int_func(inner)
+        if fn in ("min", "max"):
+            for arg in inner.args:
+                rec = cls._log_call_args(arg)
+                if rec is not None:
+                    return rec
+            return None
+        if fn != "log":
+            return None
+        if len(inner.args) != 2:
+            return None
+        return ast.unparse(inner.args[0]), ast.unparse(inner.args[1])
+
+    @classmethod
+    def _exp_assignment(cls, fn: ast.AST) -> list[tuple[str, str, str, int, int]]:
+        """Find ``<exp> = int(log(x, base))`` [-ish] assignments in ``fn``.
+
+        Returns ``(exp_name, x_src, base_src, lineno, col)`` tuples.
+        """
+        hits: list[tuple[str, str, str, int, int]] = []
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+                continue
+            tgt = node.targets[0]
+            if not isinstance(tgt, ast.Name):
+                continue
+            if not isinstance(node.value, ast.Call):
+                continue
+            if cls._int_func(node.value) != "int":
+                continue
+            if not node.value.args:
+                continue
+            log_args = cls._log_call_args(node.value.args[0])
+            if log_args is None:
+                continue
+            x_src, base_src = log_args
+            hits.append((tgt.id, x_src, base_src, node.lineno, node.col_offset))
+        return hits
+
+    @staticmethod
+    def _exp_used_in_pow(fn: ast.AST, exp_name: str, base_src: str) -> bool:
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.Pow):
+                continue
+            if ast.unparse(node.right) == exp_name and (
+                ast.unparse(node.left) == base_src or ast.unparse(node.right) == base_src
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def _has_carry_guard(fn: ast.AST, exp_name: str) -> bool:
+        """A carry-guard bumps the exponent after the format step.
+
+        humanize's fix is ``if ... >= base: exp += 1``. The discriminator is an
+        in-place increment of ``exp`` (``AugAssign(Add)``); its presence means
+        the author handled the rollover and the rule must stay silent.
+        """
+        for node in ast.walk(fn):
+            if (
+                isinstance(node, ast.AugAssign)
+                and isinstance(node.op, ast.Add)
+                and isinstance(node.target, ast.Name)
+                and node.target.id == exp_name
+            ):
+                return True
+        return False
+
+    def check(
+        self, tree: ast.AST, path: str, source: str | None = None
+    ) -> list[Finding]:
+        out: list[Finding] = []
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for exp_name, _x_src, base_src, line, col in self._exp_assignment(node):
+                if self._has_carry_guard(node, exp_name):
+                    continue
+                if not self._exp_used_in_pow(node, exp_name, base_src):
+                    continue
+                out.append(
+                    Finding(
+                        path,
+                        line,
+                        col,
+                        self.code,
+                        f"`{exp_name} = int(log(..., {base_src}))` selects the "
+                        f"magnitude from the unrounded value; formatting "
+                        f"`{base_src} ** {exp_name}`'s mantissa with rounding "
+                        "can roll it up to the base (e.g. 999.999 -> '1000.0'). "
+                        "Add a carry-guard that bumps the exponent when the "
+                        "rounded mantissa reaches the base",
+                    )
+                )
+                break  # one finding per function
+        return out
+
+
+# --------------------------------------------------------------------------- #
+# AB008 — magnitude-binning loop breaks on `<=` at the boundary  (PEDANTIC)
+# Origin: mahmoud/boltons PR #403
+# Provenance: fix merged in #403 (766b5547392f); bug = bytes2human used
+# `if abs_bytes <= next_size: break`, which keeps an exact power of 1024 in the
+# smaller bin, so bytes2human(1024) rendered as '1024B' instead of '1K'.
+# --------------------------------------------------------------------------- #
+class MagnitudeBinInclusiveBoundary:
+    """Consecutive-bin loop with an inclusive ``<=`` boundary break.
+
+    Walking sorted ``((size, symbol), (next_size, next_symbol))`` ranges and
+    breaking on ``value <= next_size`` includes the exact boundary in the
+    smaller bin -- an off-by-one that surfaces at exact powers (1024,
+    1_000_000, ...). The boundary belongs to the LARGER bin, so the break
+    must be ``< next_size``. The consecutive-pairs unpacking is the scope
+    guard: it signals "walking bins in order", at which point the inclusive
+    break is the bug class.
+    """
+
+    code = "AB008"
+    name = "magnitude-bin-inclusive-boundary-break"
+    tier = PEDANTIC
+
+    @staticmethod
+    def _is_consecutive_pairs(target: ast.expr) -> bool:
+        """``(a, b), (c, d)`` -- a tuple of two tuples."""
+        return (
+            isinstance(target, ast.Tuple)
+            and len(target.elts) == 2
+            and all(isinstance(e, ast.Tuple) for e in target.elts)
+        )
+
+    @staticmethod
+    def _if_breaks_on_lte(for_node: ast.For) -> ast.If | None:
+        for stmt in for_node.body:
+            if not isinstance(stmt, ast.If):
+                continue
+            test = stmt.test
+            if not isinstance(test, ast.Compare):
+                continue
+            if not any(isinstance(op, ast.LtE) for op in test.ops):
+                continue
+            if any(isinstance(s, ast.Break) for s in stmt.body):
+                return stmt
+        return None
+
+    def check(
+        self, tree: ast.AST, path: str, source: str | None = None
+    ) -> list[Finding]:
+        out: list[Finding] = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.For):
+                continue
+            if not self._is_consecutive_pairs(node.target):
+                continue
+            iff = self._if_breaks_on_lte(node)
+            if iff is None:
+                continue
+            out.append(
+                Finding(
+                    path,
+                    iff.lineno,
+                    iff.col_offset,
+                    self.code,
+                    "magnitude-binning loop breaks on `<=` against the next "
+                    "bin's lower bound; the exact boundary belongs to the "
+                    "larger unit (e.g. 1024 bytes -> '1K', not '1024B'). Use "
+                    "`< next_size` so the boundary rolls over",
+                )
+            )
+        return out
+
+
 CHECKERS = [
     ReplaceToEmptyPrefix(),
     SplitSingleSpace(),
     NegativeIndexNoGuard(),
     ArgparseDeadDest(),
     NotAndInOr(),
+    RadixFromSourceNotOverride(),
+    LogExpRoundedMantissaNoCarry(),
+    MagnitudeBinInclusiveBoundary(),
 ]
 
 

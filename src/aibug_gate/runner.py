@@ -198,7 +198,7 @@ def _parse_args(argv):
         action="store_true",
         help="Print the corpus (id, bug-class, fix URL, status) and exit.",
     )
-    p.add_argument("--version", action="version", version="aibug-gate 0.1.0")
+    p.add_argument("--version", action="version", version="aibug-gate 0.2.0")
     return p.parse_args(argv)
 
 

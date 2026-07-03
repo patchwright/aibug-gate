@@ -18,12 +18,24 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install
         run: pip install -e . pytest
+      - name: Corpus integrity gate
+        # The corpus IS the moat. Every rule must link a real upstream PR and
+        # must not attribute the bug to a specific generator. These invariants
+        # are gate-enforced here and visible in the CI log; a regression fails
+        # the build with a named step rather than silently slipping through.
+        run: |
+          python -m pytest -v \
+            tests/test_rules.py::test_corpus_size_and_codes \
+            tests/test_rules.py::test_every_entry_has_verifiable_upstream_fix_url \
+            tests/test_rules.py::test_merged_backed_rules_outnumber_open_backed_at_v0_2
       - name: Tests
         run: python -m pytest -q
       - name: Smoke (python -m)
         run: python -m aibug_gate --version
       - name: Self-scan (default tier — must pass clean on own source)
         run: python -m aibug_gate src/aibug_gate tests
+      - name: Self-scan (pedantic tier — must pass clean on own source)
+        run: python -m aibug_gate --pedantic src/aibug_gate tests
       - name: List rules (exercises corpus load)
         run: python -m aibug_gate --list-rules
 

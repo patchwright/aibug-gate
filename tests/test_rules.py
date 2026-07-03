@@ -8,12 +8,34 @@ stay silent on.
 
 from __future__ import annotations
 
-from pathlib import Path
+import re
 
 from aibug_gate import dataset as corpus
 from aibug_gate.runner import ProvenancedFinding, scan_source
 
 _INDEX = corpus.index(corpus.load())
+
+# The integrity tests encode the product's whole premise: every rule must
+# link a REAL upstream PR. Format + status checks run in CI; URL resolution
+# is verified by the author at commit time (see CONTRIBUTING).
+_PR_URL = re.compile(r"^https://github\.com/[^/]+/[^/]+/pull/\d+$")
+# Generator attribution must never name a specific tool unless that claim is
+# backed by verified evidence (none is, today). The corpus frames every rule
+# as "bug-class commonly shipped by AI generators" -- this denylist guards
+# against an attribution creep that the product explicitly disclaims.
+_GENERATOR_DENYLIST = (
+    "copilot",
+    "chatgpt",
+    "gpt",
+    "claude",
+    "gemini",
+    "cursor",
+    "codex",
+    "codewhisperer",
+    "deepseek",
+    "llama",
+    "mistral",
+)
 
 
 def _scan(src: str, *, pedantic: bool = False, codes=None) -> list[ProvenancedFinding]:
@@ -25,21 +47,46 @@ def _codes(src: str, *, pedantic: bool = False, codes=None) -> list[str]:
 
 
 # --------------------------------------------------------------------------- #
-# Corpus integrity — the moat. Every entry must carry provenance.
+# Corpus integrity -- the moat. Every entry must carry provenance.
 # --------------------------------------------------------------------------- #
-def test_dataset_loads_five_seed_rules():
+def test_corpus_size_and_codes():
+    """The corpus is the moat -- this test grows with every new rule.
+
+    AB001-AB005 are the wildlint-ported seed rules; AB006-AB008 are the v0.2
+    merged-PR-backed additions (shortuuid/humanize/boltons).
+    """
     rules = corpus.load()
-    assert len(rules) == 5
-    assert {r.code for r in rules} == {"AB001", "AB002", "AB003", "AB004", "AB005"}
+    assert len(rules) == 8
+    assert {r.code for r in rules} == {
+        "AB001", "AB002", "AB003", "AB004", "AB005",
+        "AB006", "AB007", "AB008",
+    }
 
 
 def test_every_entry_has_verifiable_upstream_fix_url():
     for r in corpus.load():
-        assert r.upstream_fix_url.startswith("https://github.com/"), r
+        assert _PR_URL.match(r.upstream_fix_url), r
         assert r.upstream_status in ("merged", "open", "closed"), r
         # generator attribution must NOT name a specific tool unless verified
-        assert "copilot" not in r.generator.lower().replace("bug-class ", "")
+        lowered = r.generator.lower().replace("bug-class ", "")
+        for denied in _GENERATOR_DENYLIST:
+            assert denied not in lowered, (r, denied)
         assert "commonly shipped by AI generators" in r.generator, r
+
+
+def test_merged_backed_rules_outnumber_open_backed_at_v0_2():
+    """v0.2 prioritizes merged-PR provenance over open-PR.
+
+    AB003/AB004/AB005 are open-PR (bug verified on master, fix under review);
+    every other rule is merged-PR-backed. We never let the open-PR tail grow
+    past the merged-PR body -- that is the provenance-strength discipline.
+    """
+    rules = corpus.load()
+    merged = [r for r in rules if r.upstream_status == "merged"]
+    open_ = [r for r in rules if r.upstream_status == "open"]
+    assert len(merged) >= len(open_), (merged, open_)
+    # v0.2 floor: at least 5 merged-backed rules (5 seed + 3 v0.2 - 3 open).
+    assert len(merged) >= 5, merged
 
 
 def test_finding_inlines_upstream_fix_url_in_message():
@@ -213,5 +260,151 @@ def test_print_rules_lists_all_fix_urls(capsys):
         "https://github.com/savoirfairelinux/num2words/pull/661",
         "https://github.com/un33k/python-slugify/pull/176",
         "https://github.com/alexanderlukanin13/coolname/pull/34",
+        "https://github.com/skorokithakis/shortuuid/pull/115",
+        "https://github.com/python-humanize/humanize/pull/329",
+        "https://github.com/mahmoud/boltons/pull/403",
     ):
         assert url in out, url
+
+
+# --------------------------------------------------------------------------- #
+# AB006 -- radix/length from original param after override guard
+# Origin: skorokithakis/shortuuid #115 (merged)
+# --------------------------------------------------------------------------- #
+def test_ab006_fires_on_len_alphabet_after_index_guard():
+    # Mirrors shortuuid string_to_int: alphabet_index is the documented
+    # override, but alpha_len = len(alphabet) keeps the radix on the stale
+    # source.
+    src = (
+        "def string_to_int(string, alphabet, alphabet_index=None):\n"
+        "    if alphabet_index is None:\n"
+        "        alphabet_index = {c: i for c, i in enumerate(alphabet)}\n"
+        "    alpha_len = len(alphabet)\n"
+        "    number = 0\n"
+        "    for char in string:\n"
+        "        number = number * alpha_len + alphabet_index[char]\n"
+        "    return number\n"
+    )
+    assert _codes(src) == ["AB006"]
+
+
+def test_ab006_silent_when_len_derived_from_override():
+    # Fixed shape: alpha_len = len(alphabet_index) -- override is wired through.
+    src = (
+        "def string_to_int(string, alphabet, alphabet_index=None):\n"
+        "    if alphabet_index is None:\n"
+        "        alphabet_index = {c: i for c, i in enumerate(alphabet)}\n"
+        "    alpha_len = len(alphabet_index)\n"
+        "    number = 0\n"
+        "    for char in string:\n"
+        "        number = number * alpha_len + alphabet_index[char]\n"
+        "    return number\n"
+    )
+    assert "AB006" not in _codes(src)
+
+
+def test_ab006_silent_when_no_override_guard():
+    # No `if alphabet_index is None:` guard -> the override idiom is not in
+    # play; len(alphabet) is the legitimate source. Must not false-positive.
+    src = (
+        "def f(string, alphabet, alphabet_index):\n"
+        "    return len(alphabet)\n"
+    )
+    assert "AB006" not in _codes(src)
+
+
+def test_ab006_silent_when_no_companion_index_param():
+    # Plain len(alphabet) with no alphabet_index companion -- not the
+    # override idiom at all.
+    src = "def f(alphabet):\n    return len(alphabet)\n"
+    assert "AB006" not in _codes(src)
+
+
+# --------------------------------------------------------------------------- #
+# AB007 -- log-derived exponent + rounded mantissa, no carry-guard
+# Origin: python-humanize/humanize #329 (merged)
+# --------------------------------------------------------------------------- #
+def test_ab007_fires_on_log_exp_without_carry_guard():
+    # Mirrors humanize naturalsize: exp = int(min(log(abs_bytes, base), ...))
+    # then bytes_ / (base**exp), with no exp += 1 carry-guard.
+    src = (
+        "def naturalsize(bytes_, base, suffix, format):\n"
+        "    from math import log\n"
+        "    abs_bytes = abs(bytes_)\n"
+        "    exp = int(min(log(abs_bytes, base), len(suffix)))\n"
+        "    ret = format % (bytes_ / (base ** exp))\n"
+        "    return ret\n"
+    )
+    assert _codes(src, pedantic=True) == ["AB007"]
+
+
+def test_ab007_silent_when_carry_guard_present():
+    # Fixed shape: the carry-guard `if ... >= base: exp += 1` is present, so
+    # the rollover is handled. The AugAssign(Add) on exp is the discriminator.
+    src = (
+        "def naturalsize(bytes_, base, suffix, format):\n"
+        "    from math import log\n"
+        "    abs_bytes = abs(bytes_)\n"
+        "    exp = int(min(log(abs_bytes, base), len(suffix)))\n"
+        "    if exp < len(suffix) and abs(format % (abs_bytes / (base**exp))) >= base:\n"
+        "        exp += 1\n"
+        "    ret = format % (bytes_ / (base ** exp))\n"
+        "    return ret\n"
+    )
+    assert "AB007" not in _codes(src, pedantic=True)
+
+
+def test_ab007_silent_on_log_without_pow_usage():
+    # A stats function using log() without any base**exp magnitude scaling --
+    # not the humanizer pattern, must stay silent.
+    src = (
+        "def entropy(probs, base):\n"
+        "    from math import log\n"
+        "    return -sum(p * log(p, base) for p in probs)\n"
+    )
+    assert "AB007" not in _codes(src, pedantic=True)
+
+
+# --------------------------------------------------------------------------- #
+# AB008 -- magnitude-binning loop breaks on `<=` at the boundary
+# Origin: mahmoud/boltons #403 (merged)
+# --------------------------------------------------------------------------- #
+def test_ab008_fires_on_lte_boundary_break():
+    # Mirrors boltons bytes2human: walking (size, symbol), (next_size,
+    # next_symbol) pairs and breaking on `<=` keeps 1024 in the smaller bin.
+    src = (
+        "def bytes2human(nbytes):\n"
+        "    abs_bytes = abs(nbytes)\n"
+        "    for (size, symbol), (next_size, next_symbol) in _SIZE_RANGES:\n"
+        "        if abs_bytes <= next_size:\n"
+        "            break\n"
+        "    return symbol\n"
+    )
+    assert _codes(src, pedantic=True) == ["AB008"]
+
+
+def test_ab008_silent_on_lt_boundary_break():
+    # Fixed shape: `< next_size` -- the boundary belongs to the larger bin.
+    src = (
+        "def bytes2human(nbytes):\n"
+        "    abs_bytes = abs(nbytes)\n"
+        "    for (size, symbol), (next_size, next_symbol) in _SIZE_RANGES:\n"
+        "        if abs_bytes < next_size:\n"
+        "            break\n"
+        "    return symbol\n"
+    )
+    assert "AB008" not in _codes(src, pedantic=True)
+
+
+def test_ab008_silent_on_non_consecutive_pairs_loop():
+    # A flat-tuple unpack (not consecutive pairs) with `<=` + break -- outside
+    # the scope. The rule only fires on the nested-tuple-of-pairs binning
+    # pattern, because that is where the inclusive break is the bug class.
+    src = (
+        "def f(xs):\n"
+        "    for a, b in xs:\n"
+        "        if a <= b:\n"
+        "            break\n"
+        "    return a\n"
+    )
+    assert "AB008" not in _codes(src, pedantic=True)
