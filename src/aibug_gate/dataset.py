@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
 
 @dataclass(frozen=True)
@@ -40,7 +40,7 @@ class Rule:
     tier: str
 
     @classmethod
-    def from_dict(cls, raw: dict) -> "Rule":
+    def from_dict(cls, raw: dict[str, Any]) -> "Rule":
         # Fail loud on missing fields -- a rule without provenance is the one
         # thing this tool must never ship silently.
         missing = [
@@ -112,5 +112,5 @@ def index(rules: list[Rule]) -> dict[str, Rule]:
     return {r.code: r for r in rules}
 
 
-def __iter__(self) -> Iterator[Rule]:  # pragma: no cover - convenience
+def __iter__(self: object) -> Iterator[Rule]:  # pragma: no cover - convenience
     return iter(load())

@@ -18,6 +18,7 @@ import ast
 import tokenize
 from dataclasses import dataclass
 from io import StringIO
+from typing import Protocol
 
 DEFAULT = "default"  # low false-positive; on unless deselected
 PEDANTIC = "pedantic"  # higher false-positive; opt-in via --pedantic
@@ -112,6 +113,25 @@ def _argparse_dest(call: ast.Call) -> tuple[str, str] | None:
     if positional:
         return positional, positional
     return None
+
+
+# --------------------------------------------------------------------------- #
+# Checker protocol -- structural interface every ABxxx rule implements.
+# --------------------------------------------------------------------------- #
+class Checker(Protocol):
+    """Structural interface every ABxxx rule implements.
+
+    Each rule exposes its ``code`` (looked up in ``dataset.jsonl`` to resolve
+    provenance) and ``tier`` (DEFAULT / PEDANTIC, gating ``--pedantic``), plus a
+    ``check`` method that walks the parsed module tree and emits raw findings.
+    """
+
+    code: str
+    tier: str
+
+    def check(
+        self, tree: ast.AST, path: str, source: str | None = None
+    ) -> list[Finding]: ...
 
 
 # --------------------------------------------------------------------------- #
@@ -487,10 +507,10 @@ class ArgparseDeadDest:
                 if attr == "parse_known_args":
                     return []
                 if attr == "add_argument" and node.args:
-                    dest = _argparse_dest(node)
-                    if dest is not None:
+                    dest_pair = _argparse_dest(node)
+                    if dest_pair is not None:
                         add_calls.append(
-                            (dest[0], dest[1], node.lineno, node.col_offset)
+                            (dest_pair[0], dest_pair[1], node.lineno, node.col_offset)
                         )
 
         prev = -1
@@ -579,7 +599,7 @@ class NotAndInOr:
         ) is None:
             return False
         start = (node.lineno, node.col_offset)
-        end = (node.end_lineno, node.end_col_offset)  # type: ignore[attr-defined]
+        end = (node.end_lineno, node.end_col_offset)
         first = last = None
         for idx, tok in enumerate(tokens):
             if first is None and tok.start == start:
@@ -655,13 +675,15 @@ class RadixFromSourceNotOverride:
     tier = DEFAULT
 
     @staticmethod
-    def _override_pairs(args: list[ast.arg]) -> set[str]:
+    def _override_pairs(args: list[ast.arg] | tuple[ast.arg, ...]) -> set[str]:
         """Param names ``P`` for which a companion ``P_index`` param exists."""
         names = {a.arg for a in args}
         return {a.arg for a in args if a.arg + "_index" in names}
 
     @staticmethod
-    def _has_none_guard(fn: ast.FunctionDef, base: str) -> bool:
+    def _has_none_guard(
+        fn: ast.FunctionDef | ast.AsyncFunctionDef, base: str
+    ) -> bool:
         idx = base + "_index"
         for node in ast.walk(fn):
             if not isinstance(node, ast.If):
@@ -1007,7 +1029,7 @@ class MagnitudeBinInclusiveBoundary:
         return out
 
 
-CHECKERS = [
+CHECKERS: list[Checker] = [
     ReplaceToEmptyPrefix(),
     SplitSingleSpace(),
     NegativeIndexNoGuard(),
@@ -1019,7 +1041,9 @@ CHECKERS = [
 ]
 
 
-def select_checkers(*, pedantic: bool = False, codes: set[str] | None = None) -> list:
+def select_checkers(
+    *, pedantic: bool = False, codes: set[str] | None = None
+) -> list[Checker]:
     """Return the active checkers. ``codes`` overrides the tier filter."""
     if codes is not None:
         return [c for c in CHECKERS if c.code in codes]

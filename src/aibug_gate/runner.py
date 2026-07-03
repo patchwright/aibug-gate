@@ -15,9 +15,10 @@ import fnmatch
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterable, Iterator
 
 from . import dataset as corpus
-from .checkers import DEFAULT, Finding, select_checkers
+from .checkers import Finding, select_checkers
 
 # Mirror wildlint's exclude list -- these dirs are never worth scanning.
 _DEFAULT_EXCLUDE_DIRS = frozenset(
@@ -77,7 +78,9 @@ class ProvenancedFinding:
         raise ValueError(f"unknown format {fmt!r}")
 
 
-def _is_excluded(path: Path, *, skip_first: int, extra_excludes) -> bool:
+def _is_excluded(
+    path: Path, *, skip_first: int, extra_excludes: Iterable[str]
+) -> bool:
     sub_parts = path.parts[skip_first:]
     if any(p in _DEFAULT_EXCLUDE_DIRS for p in sub_parts):
         return True
@@ -94,9 +97,9 @@ def _is_excluded(path: Path, *, skip_first: int, extra_excludes) -> bool:
     return False
 
 
-def _iter_python_files(paths, *, extra_excludes=()):
-    import ast as _ast
-
+def _iter_python_files(
+    paths: Iterable[str], *, extra_excludes: Iterable[str] = ()
+) -> Iterator[Path]:
     for raw in paths:
         root = Path(raw)
         if root.is_dir():
@@ -156,7 +159,7 @@ def scan_source(
     return out
 
 
-def _parse_args(argv):
+def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         prog="aibug-gate",
         description=(
