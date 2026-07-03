@@ -74,3 +74,40 @@ jobs:
           paths: src/aibug_gate
           pedantic: 'true'
         continue-on-error: true  # findings exit non-zero; we just want install+run to succeed
+
+  lint:
+    # Style + bugbear gate (mirrors mcp-lint). The 0.2.1 type-widening commit
+    # passed mypy/ruff locally but CI never *enforced* them, so a future
+    # regression could slip in silently. This job pins ruff and runs both
+    # `ruff check` (lint rules) and `ruff format --check` (formatting) over
+    # the whole tree (src/tests/scripts -- scripts/verify_provenance.py runs
+    # in the provenance job, so it must stay lint-clean too).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install ruff (pinned)
+        run: pip install ruff==0.6.9
+      - name: ruff check
+        run: ruff check src tests scripts
+      - name: ruff format
+        run: ruff format --check src tests scripts
+
+  type:
+    # Static-type gate (mirrors mcp-lint). mypy --strict over the package
+    # source only; tests are intentionally untyped (the project has never
+    # shipped type annotations for the test suite, and mypy's value here is
+    # on the exported surface). A widening of annotations or a new untyped
+    # public symbol fails here before release.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install mypy (pinned)
+        run: pip install mypy==1.13.0
+      - name: mypy --strict
+        run: mypy --strict src/aibug_gate
