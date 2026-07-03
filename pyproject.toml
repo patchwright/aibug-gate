@@ -37,3 +37,33 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 aibug_gate = ["dataset.jsonl"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py39"
+extend-exclude = ["tests/fixtures"]
+
+[tool.ruff.lint]
+# Mirror mcp-lint / wildlint discipline: catch real bugs, unused code, and
+# obvious style drift without becoming a style cop. B (bugbear), C4
+# (comprehensions), E/W (pycodestyle), F (pyflakes), I (isort), UP
+# (pyupgrade) -- conservative, well-understood rules.
+select = ["B", "C4", "E", "F", "I", "UP", "W"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests may run long; fixtures (if any land later) intentionally contain the
+# "vulnerable" code shapes a checker targets.
+"tests/**/*.py" = ["E501"]
+
+[tool.ruff.format]
+docstring-code-format = false
+
+[tool.mypy]
+python_version = "3.9"
+# aibug-gate ships with zero runtime deps; the package surface is small
+# enough to hold to strict. Tests are intentionally untyped (mypy runs on
+# src/ only).
+strict = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+files = ["src/aibug_gate"]

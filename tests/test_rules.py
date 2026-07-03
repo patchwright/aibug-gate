@@ -58,8 +58,14 @@ def test_corpus_size_and_codes():
     rules = corpus.load()
     assert len(rules) == 8
     assert {r.code for r in rules} == {
-        "AB001", "AB002", "AB003", "AB004", "AB005",
-        "AB006", "AB007", "AB008",
+        "AB001",
+        "AB002",
+        "AB003",
+        "AB004",
+        "AB005",
+        "AB006",
+        "AB007",
+        "AB008",
     }
 
 
@@ -188,30 +194,18 @@ def test_ab003_silent_when_dominated_by_ge_len_guard():
     # The length guard IS the fix -- ``if len(s) >= 2: return s[-2]`` cannot
     # raise IndexError. Reported as a false positive in v0.2; the guard
     # detection pass now suppresses it.
-    src = (
-        "def f(s):\n"
-        "    if len(s) >= 2:\n"
-        "        return s[-2]\n"
-    )
+    src = "def f(s):\n    if len(s) >= 2:\n        return s[-2]\n"
     assert "AB003" not in _codes(src, pedantic=True)
 
 
 def test_ab003_silent_when_dominated_by_gt_len_guard():
     # ``len(s) > 1`` is ``len(s) >= 2`` for integer len -- must also suppress.
-    src = (
-        "def f(s):\n"
-        "    if len(s) > 1:\n"
-        "        return s[-2]\n"
-    )
+    src = "def f(s):\n    if len(s) > 1:\n        return s[-2]\n"
     assert "AB003" not in _codes(src, pedantic=True)
 
 
 def test_ab003_silent_when_dominated_by_eq_len_guard():
-    src = (
-        "def f(s):\n"
-        "    if len(s) == 2:\n"
-        "        return s[-2]\n"
-    )
+    src = "def f(s):\n    if len(s) == 2:\n        return s[-2]\n"
     assert "AB003" not in _codes(src, pedantic=True)
 
 
@@ -231,21 +225,13 @@ def test_ab003_silent_inside_try_except_indexerror():
 def test_ab003_fires_when_len_guard_below_threshold():
     # ``len(s) >= 1`` does NOT protect ``s[-2]`` -- effective min len is 1,
     # but magnitude is 2. The guard-detection pass must not over-suppress.
-    src = (
-        "def f(s):\n"
-        "    if len(s) >= 1:\n"
-        "        return s[-2]\n"
-    )
+    src = "def f(s):\n    if len(s) >= 1:\n        return s[-2]\n"
     assert _codes(src, pedantic=True) == ["AB003"]
 
 
 def test_ab003_fires_when_len_guard_on_other_name():
     # A guard on ``t`` does not protect ``s[-2]``.
-    src = (
-        "def f(s, t):\n"
-        "    if len(t) >= 2:\n"
-        "        return s[-2]\n"
-    )
+    src = "def f(s, t):\n    if len(t) >= 2:\n        return s[-2]\n"
     assert _codes(src, pedantic=True) == ["AB003"]
 
 
@@ -269,12 +255,7 @@ def test_ab003_fires_when_guard_negated_in_early_return_but_unreachable():
     # if/while body -- dominance-based guard detection intentionally does not
     # recognize the early-return form. We assert the conservative behavior
     # (rule still fires) so a future improvement is a deliberate change.
-    src = (
-        "def f(s):\n"
-        "    if len(s) < 2:\n"
-        "        return None\n"
-        "    return s[-2]\n"
-    )
+    src = "def f(s):\n    if len(s) < 2:\n        return None\n    return s[-2]\n"
     assert _codes(src, pedantic=True) == ["AB003"]
 
 
@@ -309,11 +290,7 @@ def test_ab004_silent_when_dest_is_read():
 
 def test_ab004_silent_when_no_namespace_bound():
     # A definitions file -- consumption is elsewhere. Must not false-positive.
-    src = (
-        "import argparse\n"
-        "def build(p):\n"
-        "    p.add_argument('--regex-pattern')\n"
-    )
+    src = "import argparse\ndef build(p):\n    p.add_argument('--regex-pattern')\n"
     assert "AB004" not in _codes(src)
 
 
@@ -413,10 +390,7 @@ def test_ab006_silent_when_len_derived_from_override():
 def test_ab006_silent_when_no_override_guard():
     # No `if alphabet_index is None:` guard -> the override idiom is not in
     # play; len(alphabet) is the legitimate source. Must not false-positive.
-    src = (
-        "def f(string, alphabet, alphabet_index):\n"
-        "    return len(alphabet)\n"
-    )
+    src = "def f(string, alphabet, alphabet_index):\n    return len(alphabet)\n"
     assert "AB006" not in _codes(src)
 
 
@@ -436,7 +410,7 @@ def test_ab006_silent_when_len_in_error_message_only():
         "def f(x, x_index=None):\n"
         "    if x_index is None:\n"
         "        x_index = list(x)\n"
-        "    raise ValueError(f\"len was {len(x)}\")\n"
+        '    raise ValueError(f"len was {len(x)}")\n'
     )
     assert "AB006" not in _codes(src)
 

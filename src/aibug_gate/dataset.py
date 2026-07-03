@@ -17,9 +17,10 @@ without its provenance.
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -40,7 +41,7 @@ class Rule:
     tier: str
 
     @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> "Rule":
+    def from_dict(cls, raw: dict[str, Any]) -> Rule:
         # Fail loud on missing fields -- a rule without provenance is the one
         # thing this tool must never ship silently.
         missing = [

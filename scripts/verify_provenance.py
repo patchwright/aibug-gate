@@ -122,7 +122,8 @@ def main() -> int:
         expected = entry["upstream_status"]
         if expected not in KNOWN_STATUSES:
             failures.append(
-                f"{code} {url}: dataset upstream_status={expected!r} is not a known status"
+                f"{code} {url}: dataset upstream_status={expected!r} "
+                "is not a known status"
             )
             continue
         try:
@@ -131,9 +132,7 @@ def main() -> int:
             failures.append(f"{code} {url}: {exc}")
             continue
         if actual != expected:
-            failures.append(
-                f"{code} {url}: dataset={expected!r} actual={actual!r}"
-            )
+            failures.append(f"{code} {url}: dataset={expected!r} actual={actual!r}")
         else:
             print(f"OK   {code} {url} -> {actual}")
 

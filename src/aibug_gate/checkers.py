@@ -139,6 +139,18 @@ class Checker(Protocol):
 # Origin: nephila/giturlparse PR #149 (superseded by merged #152)
 # Provenance: fix merged in #152 (cf249252ed5); bug = .replace(group, "") as a strip.
 # --------------------------------------------------------------------------- #
+def _format_ab001_message(literal: str, suggestion: str) -> str:
+    """Build the AB001 finding message. Hoisted out of the call site so the
+    ternary-tense read (``startswith`` vs ``endswith``) stays legible inside
+    the ``Finding(...)`` construction."""
+    guard = "startswith" if suggestion == "removeprefix" else "endswith"
+    return (
+        f'.replace({literal!r}, "") guarded by '
+        f"{guard}({literal!r}) removes every occurrence; "
+        f"use str.{suggestion}({literal!r})"
+    )
+
+
 class ReplaceToEmptyPrefix:
     """``x.replace(P, "")`` guarded by ``x.startswith(P)`` / ``x.endswith(P)``."""
 
@@ -193,10 +205,7 @@ class ReplaceToEmptyPrefix:
                                 inner.lineno,
                                 inner.col_offset,
                                 self.code,
-                                f'.replace({literal!r}, "") guarded by '
-                                f"{'startswith' if suggestion == 'removeprefix' else 'endswith'}"
-                                f"({literal!r}) removes every occurrence; "
-                                f"use str.{suggestion}({literal!r})",
+                                _format_ab001_message(literal, suggestion),
                             )
                         )
         return out
@@ -292,9 +301,7 @@ class NegativeIndexNoGuard:
         return None
 
     @classmethod
-    def _len_guard_thresholds(
-        cls, test: ast.expr, target: str
-    ) -> list[int]:
+    def _len_guard_thresholds(cls, test: ast.expr, target: str) -> list[int]:
         """Effective minimum lengths established by ``len(target)`` comparisons
         in ``test``. A test like ``len(s) >= 2 and other`` contributes ``[2]``.
         """
@@ -313,9 +320,7 @@ class NegativeIndexNoGuard:
             ):
                 continue
             for op, cmp in zip(node.ops, node.comparators):
-                if not isinstance(cmp, ast.Constant) or not isinstance(
-                    cmp.value, int
-                ):
+                if not isinstance(cmp, ast.Constant) or not isinstance(cmp.value, int):
                     continue
                 eff = cls._effective_min_len(op, cmp.value)
                 if eff is not None:
@@ -594,9 +599,10 @@ class NotAndInOr:
         the ``not`` to ``a`` alone and the trailing ``or`` still escapes, so it
         stays a real finding.
         """
-        if getattr(node, "end_lineno", None) is None or getattr(
-            node, "end_col_offset", None
-        ) is None:
+        if (
+            getattr(node, "end_lineno", None) is None
+            or getattr(node, "end_col_offset", None) is None
+        ):
             return False
         start = (node.lineno, node.col_offset)
         end = (node.end_lineno, node.end_col_offset)
@@ -631,10 +637,7 @@ class NotAndInOr:
             for val in node.values:
                 if not isinstance(val, ast.BoolOp) or not self._and_chain_has_not(val):
                     continue
-                if (
-                    tokens is not None
-                    and self._chain_is_parenthesized(val, tokens)
-                ):
+                if tokens is not None and self._chain_is_parenthesized(val, tokens):
                     continue  # author disambiguated with parens -- suppress
                 out.append(
                     Finding(
@@ -681,9 +684,7 @@ class RadixFromSourceNotOverride:
         return {a.arg for a in args if a.arg + "_index" in names}
 
     @staticmethod
-    def _has_none_guard(
-        fn: ast.FunctionDef | ast.AsyncFunctionDef, base: str
-    ) -> bool:
+    def _has_none_guard(fn: ast.FunctionDef | ast.AsyncFunctionDef, base: str) -> bool:
         idx = base + "_index"
         for node in ast.walk(fn):
             if not isinstance(node, ast.If):
@@ -882,7 +883,8 @@ class LogExpRoundedMantissaNoCarry:
             if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.Pow):
                 continue
             if ast.unparse(node.right) == exp_name and (
-                ast.unparse(node.left) == base_src or ast.unparse(node.right) == base_src
+                ast.unparse(node.left) == base_src
+                or ast.unparse(node.right) == base_src
             ):
                 return True
         return False

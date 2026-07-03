@@ -13,9 +13,9 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import sys
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Iterator
 
 from . import dataset as corpus
 from .checkers import Finding, select_checkers
@@ -78,9 +78,7 @@ class ProvenancedFinding:
         raise ValueError(f"unknown format {fmt!r}")
 
 
-def _is_excluded(
-    path: Path, *, skip_first: int, extra_excludes: Iterable[str]
-) -> bool:
+def _is_excluded(path: Path, *, skip_first: int, extra_excludes: Iterable[str]) -> bool:
     sub_parts = path.parts[skip_first:]
     if any(p in _DEFAULT_EXCLUDE_DIRS for p in sub_parts):
         return True
@@ -105,9 +103,7 @@ def _iter_python_files(
         if root.is_dir():
             skip = len(root.parts)
             for f in sorted(root.rglob("*.py")):
-                if _is_excluded(
-                    f, skip_first=skip, extra_excludes=extra_excludes
-                ):
+                if _is_excluded(f, skip_first=skip, extra_excludes=extra_excludes):
                     continue
                 yield f
         elif root.is_file():
