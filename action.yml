@@ -1,0 +1,39 @@
+name: aibug-gate
+description: >-
+  Pre-commit/CI quality gate whose lint rules are each provenance-pinned to a
+  real bug an AI code generator shipped, with the upstream fix linked inline in
+  every finding. The corpus grows as the gift-PR fleet finds+fixes more bugs.
+author: patchwright
+branding:
+  icon: shield
+  color: red
+
+inputs:
+  paths:
+    description: Files or directories to scan (space-separated).
+    required: false
+    default: '.'
+  pedantic:
+    description: Include opt-in (pedantic) rules in addition to defaults.
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.13'
+    - name: Install aibug-gate
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: pip install .
+    - name: Run aibug-gate
+      shell: bash
+      run: |
+        PEDANTIC=""
+        if [ "${{ inputs.pedantic }}" = "true" ]; then
+          PEDANTIC="--pedantic"
+        fi
+        aibug-gate $PEDANTIC ${{ inputs.paths }}

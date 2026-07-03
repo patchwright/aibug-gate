@@ -1,0 +1,22 @@
+- id: aibug-gate
+  name: aibug-gate
+  description: >-
+    Quality gate whose lint rules are each provenance-pinned to a real bug an AI
+    code generator shipped, with the upstream fix linked inline in every finding.
+    The corpus grows as the gift-PR fleet finds+fixes more real AI bugs.
+  entry: aibug-gate
+  language: python
+  language_options:
+    python_version: python3
+  types: [python]
+  args: [--pedantic]
+- id: aibug-gate-default
+  name: aibug-gate (default tier only)
+  description: >-
+    aibug-gate with only the default (low-false-positive) tier enabled. Use this
+    if the pedantic tier is too noisy for your repo.
+  entry: aibug-gate
+  language: python
+  language_options:
+    python_version: python3
+  types: [python]

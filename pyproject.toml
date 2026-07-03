@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aibug-gate"
+version = "0.1.0"
+description = "Pre-commit / CI quality gate whose lint rules are each provenance-pinned to a real bug an AI code generator shipped, with the upstream fix linked. The corpus grows as the gift-PR fleet finds+fixes more real AI bugs."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+keywords = ["lint", "linter", "ai", "copilot", "cursor", "claude-code", "static-analysis", "pre-commit", "github-action", "provenance"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Environment :: Console",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/patchwright/aibug-gate"
+Issues = "https://github.com/patchwright/aibug-gate/issues"
+
+[project.scripts]
+aibug-gate = "aibug_gate.runner:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+aibug_gate = ["dataset.jsonl"]

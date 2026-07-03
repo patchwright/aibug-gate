@@ -1,0 +1,490 @@
+"""Detector registry for aibug-gate.
+
+Each checker is provenance-pinned to a *real* bug found in the wild (a public
+upstream PR). The detection logic is ported from wildlint's WL001-005 -- those
+rules have already been hardened against false positives over multiple releases,
+so re-deriving them from scratch would discard the build-honesty discipline.
+The codes are re-issued as AB001-AB005 to match the ``dataset.jsonl`` entries.
+
+A checker is any object exposing ``code``, ``name``, ``tier`` and a
+``check(tree, path, source=None) -> list[Finding]`` method. ``source`` is the
+raw text the tree was parsed from (``None`` when unavailable); checkers that
+need to inspect grouping parentheses -- which ``ast.parse`` discards -- use it.
+"""
+
+from __future__ import annotations
+
+import ast
+import tokenize
+from dataclasses import dataclass
+from io import StringIO
+
+DEFAULT = "default"  # low false-positive; on unless deselected
+PEDANTIC = "pedantic"  # higher false-positive; opt-in via --pedantic
+
+
+@dataclass(frozen=True)
+class Finding:
+    """A raw detection. The runner enriches ``message`` with provenance."""
+
+    path: str
+    line: int
+    col: int
+    code: str
+    message: str
+
+    def __str__(self) -> str:
+        return f"{self.path}:{self.line}:{self.col}: {self.code} {self.message}"
+
+
+def _str_const(node: ast.expr) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _significant_tokens(source: str) -> list[tokenize.TokenInfo]:
+    """Source tokens with comments and layout noise stripped.
+
+    Parenthesization is invisible to ``ast.parse`` (grouping parens are not in
+    the tree), so AB005 recovers it from the token stream.
+    """
+    tokens: list[tokenize.TokenInfo] = []
+    try:
+        for tok in tokenize.generate_tokens(StringIO(source).readline):
+            if tok.type not in _INSIGNIFICANT_TOKENS:
+                tokens.append(tok)
+    except tokenize.TokenError:
+        return []
+    return tokens
+
+
+_INSIGNIFICANT_TOKENS = frozenset(
+    {
+        tokenize.COMMENT,
+        tokenize.NL,
+        tokenize.NEWLINE,
+        tokenize.INDENT,
+        tokenize.DEDENT,
+        tokenize.ENCODING,
+        tokenize.ENDMARKER,
+    }
+)
+
+_NO_DEST_ACTIONS = {"help", "version"}
+
+
+def _argparse_dest(call: ast.Call) -> tuple[str, str] | None:
+    """Compute ``(dest, label)`` for an ``add_argument`` call, or ``None``."""
+    dest: str | None = None
+    dest_kw_seen = False
+    action: str | None = None
+    for kw in call.keywords:
+        if kw.arg == "dest":
+            dest_kw_seen = True
+            dest = _str_const(kw.value)
+        elif kw.arg == "action":
+            action = _str_const(kw.value)
+    if action in _NO_DEST_ACTIONS:
+        return None
+    if dest_kw_seen and dest is None:
+        return None
+
+    long_opt = short_opt = positional = None
+    for arg in call.args:
+        s = _str_const(arg)
+        if s is None:
+            continue
+        if s.startswith("--"):
+            long_opt = long_opt or s
+        elif s.startswith("-") and len(s) > 1:
+            short_opt = short_opt or s
+        else:
+            positional = positional or s
+
+    label = long_opt or short_opt or positional
+    if dest_kw_seen:
+        return dest, label  # type: ignore[return-value]
+    if long_opt:
+        return long_opt.lstrip("-").replace("-", "_"), long_opt
+    if short_opt:
+        return short_opt.lstrip("-"), short_opt
+    if positional:
+        return positional, positional
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# AB001 — replace-to-empty used as a prefix/suffix strip
+# Origin: nephila/giturlparse PR #149 (superseded by merged #152)
+# Provenance: fix merged in #152 (cf249252ed5); bug = .replace(group, "") as a strip.
+# --------------------------------------------------------------------------- #
+class ReplaceToEmptyPrefix:
+    """``x.replace(P, "")`` guarded by ``x.startswith(P)`` / ``x.endswith(P)``."""
+
+    code = "AB001"
+    name = "replace-to-empty-prefix"
+    tier = DEFAULT
+
+    @staticmethod
+    def _guard(test: ast.expr) -> tuple[str, str, str] | None:
+        if not (isinstance(test, ast.Call) and isinstance(test.func, ast.Attribute)):
+            return None
+        method = test.func.attr
+        if method not in ("startswith", "endswith"):
+            return None
+        if len(test.args) != 1 or test.keywords:
+            return None
+        literal = _str_const(test.args[0])
+        if literal is None:
+            return None
+        suggestion = "removeprefix" if method == "startswith" else "removesuffix"
+        return ast.unparse(test.func.value), literal, suggestion
+
+    @staticmethod
+    def _is_replace_to_empty(node: ast.Call, receiver_src: str, literal: str) -> bool:
+        if not (isinstance(node.func, ast.Attribute) and node.func.attr == "replace"):
+            return False
+        if len(node.args) != 2 or node.keywords:
+            return False
+        if _str_const(node.args[0]) != literal or _str_const(node.args[1]) != "":
+            return False
+        return ast.unparse(node.func.value) == receiver_src
+
+    def check(
+        self, tree: ast.AST, path: str, source: str | None = None
+    ) -> list[Finding]:
+        out: list[Finding] = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.If):
+                continue
+            guard = self._guard(node.test)
+            if guard is None:
+                continue
+            receiver_src, literal, suggestion = guard
+            for stmt in node.body:
+                for inner in ast.walk(stmt):
+                    if isinstance(inner, ast.Call) and self._is_replace_to_empty(
+                        inner, receiver_src, literal
+                    ):
+                        out.append(
+                            Finding(
+                                path,
+                                inner.lineno,
+                                inner.col_offset,
+                                self.code,
+                                f'.replace({literal!r}, "") guarded by '
+                                f"{'startswith' if suggestion == 'removeprefix' else 'endswith'}"
+                                f"({literal!r}) removes every occurrence; "
+                                f"use str.{suggestion}({literal!r})",
+                            )
+                        )
+        return out
+
+
+# --------------------------------------------------------------------------- #
+# AB002 — str.split(' ') instead of str.split()
+# Origin: derek73/python-nameparser PR #164
+# Provenance: fix merged in #164 (5c1954718cd); bug = .split(' ').
+# --------------------------------------------------------------------------- #
+class SplitSingleSpace:
+    """``s.split(' ')`` where ``s.split()`` was almost certainly meant."""
+
+    code = "AB002"
+    name = "split-single-space"
+    tier = PEDANTIC
+
+    def check(
+        self, tree: ast.AST, path: str, source: str | None = None
+    ) -> list[Finding]:
+        out: list[Finding] = []
+        for node in ast.walk(tree):
+            if not (
+                isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            ):
+                continue
+            if node.func.attr not in ("split", "rsplit"):
+                continue
+            if not node.args:
+                continue
+            if _str_const(node.args[0]) != " ":
+                continue
+            out.append(
+                Finding(
+                    path,
+                    node.lineno,
+                    node.col_offset,
+                    self.code,
+                    f".{node.func.attr}(' ') keeps empty tokens and will not "
+                    "collapse/trim whitespace; use "
+                    f".{node.func.attr}() unless single-space splitting is intended",
+                )
+            )
+        return out
+
+
+# --------------------------------------------------------------------------- #
+# AB003 — deep negative index without a length guard  (PEDANTIC)
+# Origin: savoirfairelinux/num2words PR #661
+# Provenance: PR #661 open; bug on master (07814cb11415) = ordinal [-2] IndexError.
+# --------------------------------------------------------------------------- #
+class NegativeIndexNoGuard:
+    """``x[-k]`` with ``k >= 2`` — IndexError if the sequence is shorter than k."""
+
+    code = "AB003"
+    name = "negative-index-no-guard"
+    tier = PEDANTIC
+
+    def check(
+        self, tree: ast.AST, path: str, source: str | None = None
+    ) -> list[Finding]:
+        out: list[Finding] = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Subscript):
+                continue
+            idx = node.slice
+            if (
+                isinstance(idx, ast.UnaryOp)
+                and isinstance(idx.op, ast.USub)
+                and isinstance(idx.operand, ast.Constant)
+                and isinstance(idx.operand.value, int)
+                and idx.operand.value >= 2
+            ):
+                target = ast.unparse(node.value)
+                out.append(
+                    Finding(
+                        path,
+                        node.lineno,
+                        node.col_offset,
+                        self.code,
+                        f"{target}[-{idx.operand.value}] raises IndexError if "
+                        f"len({target}) < {idx.operand.value}; add a length guard",
+                    )
+                )
+        return out
+
+
+# --------------------------------------------------------------------------- #
+# AB004 — argparse option defined but never wired (its dest is never read)
+# Origin: un33k/python-slugify PR #180 (closed as duplicate of #176)
+# Provenance: bug on master (7b6d5d96c19); fix PR #176 open.
+# --------------------------------------------------------------------------- #
+class ArgparseDeadDest:
+    """An ``add_argument`` whose ``dest`` is never read — the flag is dropped."""
+
+    code = "AB004"
+    name = "argparse-dead-dest"
+    tier = DEFAULT
+
+    @staticmethod
+    def _anno_is_namespace(anno: ast.expr) -> bool:
+        return ast.unparse(anno) in ("argparse.Namespace", "Namespace")
+
+    @staticmethod
+    def _dynamic_namespace_access(node: ast.AST, ns_names: set[str]) -> bool:
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr == "__dict__"
+            and isinstance(node.value, ast.Name)
+            and node.value.id in ns_names
+        ):
+            return True
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in ("vars", "getattr", "setattr", "hasattr")
+        ):
+            return any(isinstance(a, ast.Name) and a.id in ns_names for a in node.args)
+        return False
+
+    def check(
+        self, tree: ast.AST, path: str, source: str | None = None
+    ) -> list[Finding]:
+        add_calls: list[tuple[str, str, int, int]] = []
+        ns_names: set[str] = set()
+        alias_sources: dict[str, set[str]] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                if (
+                    isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Attribute)
+                    and node.value.func.attr == "parse_args"
+                ):
+                    ns_names.update(
+                        t.id for t in node.targets if isinstance(t, ast.Name)
+                    )
+                elif isinstance(node.value, ast.Name):
+                    for t in node.targets:
+                        if isinstance(t, ast.Name):
+                            alias_sources.setdefault(t.id, set()).add(node.value.id)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                a = node.args
+                for arg in (*a.posonlyargs, *a.args, *a.kwonlyargs):
+                    if arg.annotation is not None and self._anno_is_namespace(
+                        arg.annotation
+                    ):
+                        ns_names.add(arg.arg)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                attr = node.func.attr
+                if attr == "parse_known_args":
+                    return []
+                if attr == "add_argument" and node.args:
+                    dest = _argparse_dest(node)
+                    if dest is not None:
+                        add_calls.append(
+                            (dest[0], dest[1], node.lineno, node.col_offset)
+                        )
+
+        prev = -1
+        while len(ns_names) != prev:
+            prev = len(ns_names)
+            for tgt, srcs in alias_sources.items():
+                if tgt not in ns_names and srcs & ns_names:
+                    ns_names.add(tgt)
+
+        if not add_calls or not ns_names:
+            return []
+
+        ns_attrs: set[str] = set()
+        for node in ast.walk(tree):
+            if self._dynamic_namespace_access(node, ns_names):
+                return []
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id in ns_names
+            ):
+                ns_attrs.add(node.attr)
+
+        collected = {d for d, _, _, _ in add_calls}
+        if not (collected & ns_attrs):
+            return []
+
+        out: list[Finding] = []
+        seen: set[str] = set()
+        for dest, label, line, col in add_calls:
+            if dest in ns_attrs or dest in seen:
+                continue
+            seen.add(dest)
+            out.append(
+                Finding(
+                    path,
+                    line,
+                    col,
+                    self.code,
+                    f"argparse option {label!r} (dest {dest!r}) is parsed but its "
+                    "value is never read; the flag is silently ignored",
+                )
+            )
+        return out
+
+
+# --------------------------------------------------------------------------- #
+# AB005 — `not A and B or C` precedence (and binds tighter than or)
+# Origin: alexanderlukanin13/coolname PR #34
+# Provenance: PR #34 open; bug on master (7f895eed330e) = __nocheck precedence.
+# --------------------------------------------------------------------------- #
+class NotAndInOr:
+    """Advisory: ``not A and B or C`` precedence ambiguity."""
+
+    code = "AB005"
+    name = "not-and-in-or-precedence"
+    tier = PEDANTIC
+
+    @staticmethod
+    def _and_chain_has_not(node: ast.BoolOp) -> bool:
+        return isinstance(node.op, ast.And) and any(
+            isinstance(v, ast.UnaryOp) and isinstance(v.op, ast.Not)
+            for v in node.values
+        )
+
+    @staticmethod
+    def _chain_is_parenthesized(
+        node: ast.expr, tokens: list[tokenize.TokenInfo]
+    ) -> bool:
+        """Whether ``node``'s source span is wrapped in a matching ``(...)`` pair.
+
+        ``ast.parse`` discards grouping parentheses, so ``(not a and b) or c``
+        and the unparenthesized bug parse to the *same* tree. Wrapping parens
+        signal "I scoped this on purpose", at which point the precedence the
+        rule warns about is no longer ambiguous, so we suppress.
+
+        Working in token space (comments/layout already stripped), find the
+        node's first and last significant tokens and check the ones immediately
+        around them: if they are ``(`` and ``)``, the node is parenthesized.
+        Only a pair wrapping *this* node suppresses: ``(not a) and b`` scopes
+        the ``not`` to ``a`` alone and the trailing ``or`` still escapes, so it
+        stays a real finding.
+        """
+        if getattr(node, "end_lineno", None) is None or getattr(
+            node, "end_col_offset", None
+        ) is None:
+            return False
+        start = (node.lineno, node.col_offset)
+        end = (node.end_lineno, node.end_col_offset)  # type: ignore[attr-defined]
+        first = last = None
+        for idx, tok in enumerate(tokens):
+            if first is None and tok.start == start:
+                first = idx
+            if tok.end == end and first is not None:
+                last = idx
+                break
+        if first is None or last is None:
+            return False
+        left = tokens[first - 1] if first > 0 else None
+        right = tokens[last + 1] if last + 1 < len(tokens) else None
+        return (
+            left is not None
+            and left.type == tokenize.OP
+            and left.string == "("
+            and right is not None
+            and right.type == tokenize.OP
+            and right.string == ")"
+        )
+
+    def check(
+        self, tree: ast.AST, path: str, source: str | None = None
+    ) -> list[Finding]:
+        out: list[Finding] = []
+        tokens = _significant_tokens(source) if source is not None else None
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.BoolOp) or not isinstance(node.op, ast.Or):
+                continue
+            for val in node.values:
+                if not isinstance(val, ast.BoolOp) or not self._and_chain_has_not(val):
+                    continue
+                if (
+                    tokens is not None
+                    and self._chain_is_parenthesized(val, tokens)
+                ):
+                    continue  # author disambiguated with parens -- suppress
+                out.append(
+                    Finding(
+                        path,
+                        val.lineno,
+                        val.col_offset,
+                        self.code,
+                        "advisory: `not A and B or C` -- `and` binds tighter than "
+                        "`or`, so the leading `not A and` guards only B, not the "
+                        "trailing `or` branches; review whether the guard should "
+                        "cover all (write `not A and (B or C)`)",
+                    )
+                )
+                break  # one finding per `or` chain
+        return out
+
+
+CHECKERS = [
+    ReplaceToEmptyPrefix(),
+    SplitSingleSpace(),
+    NegativeIndexNoGuard(),
+    ArgparseDeadDest(),
+    NotAndInOr(),
+]
+
+
+def select_checkers(*, pedantic: bool = False, codes: set[str] | None = None) -> list:
+    """Return the active checkers. ``codes`` overrides the tier filter."""
+    if codes is not None:
+        return [c for c in CHECKERS if c.code in codes]
+    return [c for c in CHECKERS if c.tier == DEFAULT or pedantic]
