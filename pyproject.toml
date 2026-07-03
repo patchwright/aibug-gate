@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aibug-gate"
-version = "0.2.0"
+version = "0.2.1"
 description = "Pre-commit / CI quality gate whose lint rules are each provenance-pinned to a real bug an AI code generator shipped, with the upstream fix linked. The corpus grows as the gift-PR fleet finds+fixes more real AI bugs."
 readme = "README.md"
 requires-python = ">=3.9"

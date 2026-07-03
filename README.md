@@ -34,7 +34,7 @@ AB001/AB004/AB006 are default-tier (low false-positive); AB002/AB003/AB005/AB007
 ### As a CLI
 
 ```bash
-pip install git+https://github.com/patchwright/aibug-gate@v0.1.0
+pip install git+https://github.com/patchwright/aibug-gate@v0.2.1
 aibug-gate --list-rules
 aibug-gate path/to/your/code            # default tier
 aibug-gate --pedantic path/to/your/code # include opt-in rules
@@ -47,7 +47,7 @@ In `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/patchwright/aibug-gate
-    rev: v0.1.0
+    rev: v0.2.1
     hooks:
       - id: aibug-gate        # pedantic tier (catches more, may be noisy)
         args: [--pedantic]
@@ -58,7 +58,7 @@ repos:
 ### As a GitHub Action
 
 ```yaml
-- uses: patchwright/aibug-gate@v0.1.0
+- uses: patchwright/aibug-gate@v0.2.1
   with:
     paths: src/                # files or dirs to scan (default: '.')
     pedantic: 'true'           # include opt-in rules (default: 'false')

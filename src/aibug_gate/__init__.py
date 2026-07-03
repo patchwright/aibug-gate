@@ -7,7 +7,7 @@ fleet finds and fixes more real bugs.
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.2.1"
 
 from .runner import main  # noqa: E402  (re-exported for console_scripts)
 
