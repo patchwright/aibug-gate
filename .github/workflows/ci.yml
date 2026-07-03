@@ -39,6 +39,30 @@ jobs:
       - name: List rules (exercises corpus load)
         run: python -m aibug_gate --list-rules
 
+  provenance:
+    # The product's claim is *auditable* provenance. Pre-v0.2.1 the URL was
+    # format-gated (regex) but its *resolution* (PR exists + actual
+    # merged/open state matches the dataset) was author-attested at commit
+    # time. This job closes that gap by calling the GitHub API for each
+    # dataset.jsonl entry and asserting the recorded upstream_status matches
+    # the live PR. A stale status, a typo'd PR number, or a re-opened/denied
+    # PR fails the build with a named step.
+    #
+    # The auto-provided GITHUB_TOKEN has read access to public repos and
+    # 5000 req/hr budget; 8 entries is trivial.
+    name: Provenance resolution (PR status matches dataset)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Resolve each upstream_fix_url and assert status matches
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python scripts/verify_provenance.py
+        continue-on-error: false
+
   action:
     # Verify the GitHub Action wrapper actually installs+runs from a clean checkout.
     runs-on: ubuntu-latest
